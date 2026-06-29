@@ -2,10 +2,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:hapi/providers/user_provider.dart';
-import 'package:hapi/services/rtc/funint_rtc_extended_service.dart';
+import 'package:hapi/services/rtc/funint_rtc_service.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+// ─────────────────────────────────────────────
+// Mode selector for the test screen
+// ─────────────────────────────────────────────
 enum _RoomMode { voice, video }
 
 const _emojiOptions = [
@@ -38,24 +42,29 @@ class _ChatMessage {
   }) : time = DateTime.now();
 }
 
+// ─────────────────────────────────────────────
+// Screen
+// ─────────────────────────────────────────────
 class RtcTestScreen extends ConsumerStatefulWidget {
   const RtcTestScreen({super.key});
+
   @override
   ConsumerState<RtcTestScreen> createState() => _RtcTestScreenState();
 }
 
 class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
-  final FunintRtcExtended _rtc = FunintRtcExtended();
-  final _roomController = TextEditingController(text: 'test_room_123');
+  final FunintRtcService _rtc = FunintRtcService();
   final _msgController = TextEditingController();
   final _chatScrollController = ScrollController();
 
+  // ── State ──
   bool _isJoined = false;
   bool _isMuted = false;
   bool _isSpeakerOn = true;
   bool _isVideoEnabled = true;
   bool _isScreenSharing = false;
   bool _isJoining = false;
+  String? _selectedRoomId;
 
   _RoomMode _mode = _RoomMode.voice;
   String _status = 'Disconnected';
@@ -64,7 +73,12 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
 
   final List<String> _remoteUsers = [];
   final List<_ChatMessage> _chat = [];
-  StreamSubscription<FunintRtcEventData>? _eventSub;
+
+  StreamSubscription<Map<String, dynamic>>? _eventSub;
+
+  // ─────────────────────────────────────────────
+  // Init / dispose
+  // ─────────────────────────────────────────────
 
   @override
   void initState() {
@@ -82,79 +96,101 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
   void dispose() {
     _eventSub?.cancel();
     _rtc.dispose();
-    _roomController.dispose();
     _msgController.dispose();
     _chatScrollController.dispose();
     super.dispose();
   }
 
-  void _onEvent(FunintRtcEventData e) {
+  // ─────────────────────────────────────────────
+  // Event handling
+  // ─────────────────────────────────────────────
+
+  void _onEvent(Map<String, dynamic> event) {
     if (!mounted) return;
+    final eventType = event['event'] as String?;
     setState(() {
-      switch (e.event) {
-        case FunintRtcEvent.connected:
+      switch (eventType) {
+        case 'connected':
           _status = 'Connecting…';
           break;
-        case FunintRtcEvent.joinedChannel:
-          _connectedRoom = e.channel;
+
+        case 'joinedChannel':
+          _connectedRoom = event['channel'] as String?;
           _status = 'In Room';
           _isJoined = true;
           _isJoining = false;
-          _addSystem('Joined ${e.channel}');
+          _addSystem('Joined ${event['channel']}');
           break;
-        case FunintRtcEvent.localStream:
+
+        case 'localStream':
           _addSystem('Local stream ready');
-          // Removed manual attachment - Kotlin handles this automatically now
           break;
-        case FunintRtcEvent.remoteUserJoined:
-          final uid = e.uid ?? 'unknown';
+
+        case 'remoteUserJoined':
+          final uid = event['uid'] as String? ?? 'unknown';
           if (!_remoteUsers.contains(uid)) {
             _remoteUsers.add(uid);
             _addSystem('$uid joined');
           }
           break;
-        case FunintRtcEvent.remoteUserLeft:
-          final uid = e.uid ?? 'unknown';
+
+        case 'remoteUserLeft':
+          final uid = event['uid'] as String? ?? 'unknown';
           _remoteUsers.remove(uid);
           _addSystem('$uid left');
           break;
-        case FunintRtcEvent.connectionState:
-          _connectionIndicator = e.state ?? '';
+
+        case 'connectionState':
+          _connectionIndicator = event['state'] as String? ?? '';
           break;
-        case FunintRtcEvent.messageReceived:
+
+        case 'messageReceived':
           _chat.add(
             _ChatMessage(
-              sender: e.sender ?? 'participant',
-              text: e.message ?? '',
+              sender: event['sender'] as String? ?? 'participant',
+              text: event['message'] as String? ?? '',
             ),
           );
           _scrollToBottom();
           break;
-        case FunintRtcEvent.messageSent:
+
+        case 'messageSent':
           _chat.add(
-            _ChatMessage(sender: 'You', text: e.message ?? '', isLocal: true),
+            _ChatMessage(
+              sender: 'You',
+              text: event['message'] as String? ?? '',
+              isLocal: true,
+            ),
           );
           _scrollToBottom();
           break;
-        case FunintRtcEvent.screenShareStarted:
+
+        case 'screenShareStarted':
           _isScreenSharing = true;
           _addSystem('Screen share started');
           break;
-        case FunintRtcEvent.screenShareStopped:
+
+        case 'screenShareStopped':
           _isScreenSharing = false;
           _addSystem('Screen share stopped');
           break;
-        case FunintRtcEvent.userMuteAudio:
-          if (e.uid == 'local') _isMuted = e.muted ?? _isMuted;
+
+        case 'userMuteAudio':
+          if (event['uid'] == 'local') {
+            _isMuted = event['muted'] as bool? ?? _isMuted;
+          }
           break;
-        case FunintRtcEvent.leftChannel:
+
+        case 'leftChannel':
           _resetState();
           break;
-        case FunintRtcEvent.error:
+
+        case 'error':
           _status = 'Error';
           _isJoining = false;
-          _addSystem('⚠ ${e.message}');
+          _addSystem('⚠ ${event['message']}');
           break;
+
         default:
           break;
       }
@@ -171,6 +207,7 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     _isVideoEnabled = true;
     _isScreenSharing = false;
     _connectionIndicator = '';
+    _selectedRoomId = null;
   }
 
   void _addSystem(String text) {
@@ -191,9 +228,11 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     });
   }
 
-  // ─── Actions ──────────────────────────────────
-  Future<void> _joinRoom() async {
-    final roomId = _roomController.text.trim();
+  // ─────────────────────────────────────────────
+  // Actions
+  // ─────────────────────────────────────────────
+
+  Future<void> _joinRoom(String roomId) async {
     final user = ref.read(userProvider);
     if (roomId.isEmpty || user.id.isEmpty || _isJoining) return;
 
@@ -202,7 +241,10 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
         : [Permission.microphone];
 
     final statuses = await neededPermissions.request();
-    if (!statuses.values.every((s) => s == PermissionStatus.granted)) {
+    final allGranted = statuses.values.every(
+      (s) => s == PermissionStatus.granted,
+    );
+    if (!allGranted) {
       _addSystem('Required permissions denied');
       return;
     }
@@ -211,6 +253,7 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
       _isJoining = true;
       _status = 'Joining…';
       _remoteUsers.clear();
+      _selectedRoomId = roomId;
     });
 
     try {
@@ -235,7 +278,7 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
 
   Future<void> _toggleMute() async {
     await _rtc.toggleMute();
-    setState(() => _isMuted = _rtc.isMuted);
+    setState(() => _isMuted = _rtc.isMuted());
   }
 
   Future<void> _toggleVideo() async {
@@ -270,7 +313,10 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     Navigator.pop(context);
   }
 
-  // ─── Build ────────────────────────────────────
+  // ─────────────────────────────────────────────
+  // Build
+  // ─────────────────────────────────────────────
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -287,7 +333,7 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
                       if (_mode == _RoomMode.video) _buildVideoStage(),
                       if (_mode == _RoomMode.voice && _isJoined)
                         _buildVoiceStage(),
-                      if (!_isJoined) _buildJoinOverlay(),
+                      if (!_isJoined) _buildRoomListOverlay(),
                     ],
                   ),
                 ),
@@ -301,7 +347,10 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     );
   }
 
-  // ─── HEADER ──────────────────────────────────
+  // ─────────────────────────────────────────────
+  // Header
+  // ─────────────────────────────────────────────
+
   Widget _buildHeader() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -417,80 +466,156 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     );
   }
 
-  // ─── JOIN OVERLAY ────────────────────────────
-  Widget _buildJoinOverlay() {
+  // ─────────────────────────────────────────────
+  // Room List Overlay
+  // ─────────────────────────────────────────────
+
+  Widget _buildRoomListOverlay() {
     return Container(
       color: const Color(0xFF0F172A),
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.05),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                padding: const EdgeInsets.all(4),
-                child: Row(
-                  children: [
-                    _modeTab('Voice', _RoomMode.voice, Icons.mic),
-                    _modeTab('Video', _RoomMode.video, Icons.videocam),
-                  ],
-                ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Container(
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.05),
+                borderRadius: BorderRadius.circular(14),
               ),
-              const SizedBox(height: 24),
-              TextField(
-                controller: _roomController,
-                style: const TextStyle(color: Colors.white, fontSize: 16),
-                textAlign: TextAlign.center,
-                decoration: InputDecoration(
-                  hintText: 'Room ID',
-                  hintStyle: const TextStyle(color: Colors.white38),
-                  filled: true,
-                  fillColor: Colors.white.withValues(alpha: 0.05),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide.none,
-                  ),
-                  contentPadding: const EdgeInsets.symmetric(vertical: 18),
-                ),
+              padding: const EdgeInsets.all(4),
+              child: Row(
+                children: [
+                  _modeTab('Voice', _RoomMode.voice, Icons.mic),
+                  _modeTab('Video', _RoomMode.video, Icons.videocam),
+                ],
               ),
-              const SizedBox(height: 20),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton(
-                  onPressed: _isJoining ? null : _joinRoom,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF1DE9B6),
-                    foregroundColor: Colors.black87,
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
+            ),
+          ),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance
+                  .collection('rooms')
+                  .where('isActive', isEqualTo: true)
+                  .snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return Center(
+                    child: Text(
+                      'Error: ${snapshot.error}',
+                      style: const TextStyle(color: Colors.white38),
                     ),
-                  ),
-                  child: _isJoining
-                      ? const SizedBox(
-                          height: 20,
-                          width: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.black54,
+                  );
+                }
+                if (!snapshot.hasData) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+
+                final rooms = snapshot.data!.docs;
+                if (rooms.isEmpty) {
+                  return const Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.speaker_group,
+                          color: Colors.white24,
+                          size: 48,
+                        ),
+                        SizedBox(height: 12),
+                        Text(
+                          'No active rooms',
+                          style: TextStyle(color: Colors.white38),
+                        ),
+                        SizedBox(height: 8),
+                        Text(
+                          'Create a room from the main app',
+                          style: TextStyle(color: Colors.white24, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                return ListView.builder(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  itemCount: rooms.length,
+                  itemBuilder: (context, index) {
+                    final doc = rooms[index];
+                    final data = doc.data() as Map<String, dynamic>;
+                    final roomId = doc.id;
+                    final roomName = data['roomName'] ?? roomId;
+                    final participants =
+                        (data['participants'] as List?)?.length ?? 0;
+                    final hostName = data['hostName'] ?? 'Unknown';
+
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      color: Colors.white.withValues(alpha: 0.05),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: _selectedRoomId == roomId
+                              ? const Color(0xFF1DE9B6)
+                              : Colors.white10,
+                          width: 1,
+                        ),
+                      ),
+                      child: ListTile(
+                        leading: Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: const Color(
+                              0xFF1DE9B6,
+                            ).withValues(alpha: 0.15),
+                            shape: BoxShape.circle,
                           ),
-                        )
-                      : Text(
-                          'Join ${_mode == _RoomMode.voice ? 'Voice' : 'Video'} Room',
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
+                          child: const Icon(
+                            Icons.speaker_group,
+                            color: Color(0xFF1DE9B6),
                           ),
                         ),
-                ),
-              ),
-            ],
+                        title: Text(
+                          roomName,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '$participants participant${participants > 1 ? 's' : ''} • Hosted by $hostName',
+                          style: const TextStyle(color: Colors.white38),
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: _isJoining && _selectedRoomId == roomId
+                              ? null
+                              : () => _joinRoom(roomId),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF1DE9B6),
+                            foregroundColor: Colors.black,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          child: _isJoining && _selectedRoomId == roomId
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.black54,
+                                  ),
+                                )
+                              : const Text('Join'),
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -533,9 +658,11 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     );
   }
 
-  // ─── VIDEO STAGE ─────────────────────────────
+  // ─────────────────────────────────────────────
+  // Video stage
+  // ─────────────────────────────────────────────
+
   Widget _buildVideoStage() {
-    final count = (_remoteUsers.length + 1).clamp(1, 4);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 250),
       child: GridView.builder(
@@ -546,7 +673,7 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
           crossAxisSpacing: 12,
           childAspectRatio: 0.8,
         ),
-        itemCount: count.clamp(1, 2),
+        itemCount: 2,
         itemBuilder: (_, index) {
           final isLocal = index == 0;
           return _buildVideoTile(isLocal);
@@ -645,7 +772,10 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     );
   }
 
-  // ─── VOICE STAGE ─────────────────────────────
+  // ─────────────────────────────────────────────
+  // Voice stage
+  // ─────────────────────────────────────────────
+
   Widget _buildVoiceStage() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 250),
@@ -662,14 +792,14 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
           ),
           const SizedBox(height: 8),
           Text(
-            '${_remoteUsers.length + 1} participant${_remoteUsers.isEmpty ? '' : 's'}',
+            '${_remoteUsers.length + 1} participant${_remoteUsers.length == 0 ? '' : 's'}',
             style: const TextStyle(color: Colors.white38, fontSize: 13),
           ),
           const SizedBox(height: 24),
           _buildVoiceParticipantTile('You (local)', isLocal: true),
-          ...(_remoteUsers.map(
+          ..._remoteUsers.map(
             (uid) => _buildVoiceParticipantTile(uid, isLocal: false),
-          )),
+          ),
         ],
       ),
     );
@@ -716,7 +846,10 @@ class _RtcTestScreenState extends ConsumerState<RtcTestScreen> {
     );
   }
 
-  // ─── BOTTOM BAR ──────────────────────────────
+  // ─────────────────────────────────────────────
+  // Bottom bar (controls + chat)
+  // ─────────────────────────────────────────────
+
   Widget _buildBottomBar() {
     return Container(
       decoration: BoxDecoration(

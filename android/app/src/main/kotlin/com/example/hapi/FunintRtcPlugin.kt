@@ -36,6 +36,7 @@ class FunintRtcPlugin :
     private var rtc: RtcServiceSdk? = null
     private var eventSink: EventChannel.EventSink? = null
     private var isVideoMode = false
+    private var currentRoomId: String? = null
 
     private val activeRemoteUsers = mutableSetOf<String>()
     private val SCREEN_SHARE_REQUEST_CODE = 1001
@@ -46,27 +47,19 @@ class FunintRtcPlugin :
         var localRenderer: SurfaceViewRenderer? = null
         var remoteRenderer: SurfaceViewRenderer? = null
         val rootEglBase: EglBase by lazy { EglBase.create() }
-        
-        // Flag to prevent multiple attaches
-        var renderersAttached = false
     }
+
+    // ── Engine lifecycle ──────────────────────────────────────────────────────
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
-
         methodChannel = MethodChannel(binding.binaryMessenger, "funint_rtc/methods")
         methodChannel.setMethodCallHandler(this)
-
         eventChannel = EventChannel(binding.binaryMessenger, "funint_rtc/events")
         eventChannel.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, sink: EventChannel.EventSink?) {
-                eventSink = sink
-            }
-            override fun onCancel(arguments: Any?) {
-                eventSink = null
-            }
+            override fun onListen(arguments: Any?, sink: EventChannel.EventSink?) { eventSink = sink }
+            override fun onCancel(arguments: Any?) { eventSink = null }
         })
-
         binding.platformViewRegistry.registerViewFactory(
             "funint_rtc_video_view",
             RtcVideoViewFactory(binding.applicationContext)
@@ -77,6 +70,8 @@ class FunintRtcPlugin :
         methodChannel.setMethodCallHandler(null)
         releaseRtc()
     }
+
+    // ── Activity lifecycle ────────────────────────────────────────────────────
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
@@ -89,13 +84,13 @@ class FunintRtcPlugin :
     }
     override fun onDetachedFromActivity() { activity = null }
 
+    // ── Screen share result ───────────────────────────────────────────────────
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != SCREEN_SHARE_REQUEST_CODE) return false
         if (resultCode == Activity.RESULT_OK && data != null) {
             rtc?.startScreenShare(data, object : MediaProjection.Callback() {
-                override fun onStop() {
-                    emit("screenShareStopped")
-                }
+                override fun onStop() { emit("screenShareStopped") }
             })
             emit("screenShareStarted")
         } else {
@@ -104,83 +99,110 @@ class FunintRtcPlugin :
         return true
     }
 
+    // ── Method channel ────────────────────────────────────────────────────────
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "join" -> handleJoin(call, result)
             "refreshToken" -> handleRefreshToken(call, result)
             "attachRenderers" -> {
-                val local = localRenderer
-                val remote = remoteRenderer
-                if (local != null && remote != null && rtc != null) {
-                    if (!renderersAttached) {
-                        rtc?.attachRenderers(local, remote)
-                        renderersAttached = true
-                        Log.d(TAG, "attachRenderers called from Flutter - success")
-                        result.success(null)
-                    } else {
-                        Log.d(TAG, "attachRenderers already attached - skipping")
-                        result.success(null)
-                    }
-                } else {
-                    result.error("NOT_READY", "Renderers or RTC not ready", null)
-                }
-            }
-            "leave" -> {
-                releaseRtc()
+                doAttachRenderers()
                 result.success(null)
             }
-            "muteAudio" -> {
+            "leave" -> { releaseRtc(); result.success(null) }
+            "muteAudio" -> { 
                 rtc?.muteLocalAudio(call.argument<Boolean>("mute") ?: true)
+                emit("userMuteAudio", mapOf("uid" to "local", "muted" to (call.argument<Boolean>("mute") ?: true)))
                 result.success(null)
             }
-            "setVideoEnabled" -> {
+            "setVideoEnabled" -> { 
                 rtc?.setLocalVideoEnabled(call.argument<Boolean>("enabled") ?: false)
                 result.success(null)
             }
-            "setNoiseCancellation" -> {
+            "setNoiseCancellation" -> { 
                 rtc?.setNoiseCancellationEnabled(call.argument<Boolean>("enabled") ?: true)
                 result.success(null)
             }
-            "setSpeakerphone" -> {
+            "setSpeakerphone" -> { 
                 rtc?.setSpeakerphoneOn(call.argument<Boolean>("on") ?: true)
                 result.success(null)
             }
             "sendMessage" -> {
-                val message = call.argument<String>("message")
-                if (message.isNullOrEmpty()) {
+                val msg = call.argument<String>("message")
+                if (msg.isNullOrEmpty()) { 
                     result.error("NO_MESSAGE", "message required", null)
                     return
                 }
-                rtc?.sendMessage(message)
+                rtc?.sendMessage(msg)
+                emit("messageSent", mapOf("message" to msg, "sender" to "local"))
                 result.success(null)
             }
             "startScreenShare" -> {
-                val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
-                        as MediaProjectionManager
-                activity?.startActivityForResult(
-                    manager.createScreenCaptureIntent(),
-                    SCREEN_SHARE_REQUEST_CODE
-                ) ?: result.error("NO_ACTIVITY", "Activity not attached", null)
+                val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                activity?.startActivityForResult(mgr.createScreenCaptureIntent(), SCREEN_SHARE_REQUEST_CODE)
+                    ?: result.error("NO_ACTIVITY", "Activity not attached", null)
                 result.success(null)
             }
-            "stopScreenShare" -> {
+            "stopScreenShare" -> { 
                 rtc?.stopScreenShare()
+                emit("screenShareStopped")
                 result.success(null)
+            }
+            "getConnectionState" -> {
+                // Return current connection state
+                result.success(mapOf(
+                    "isConnected" to (rtc != null),
+                    "isVideoMode" to isVideoMode,
+                    "roomId" to currentRoomId
+                ))
             }
             else -> result.notImplemented()
         }
     }
 
+    // ── Join ──────────────────────────────────────────────────────────────────
+
     private fun handleJoin(call: MethodCall, result: MethodChannel.Result) {
-        val token = call.argument<String>("token")
-            ?: return result.error("NO_TOKEN", "token required", null)
-        val roomId = call.argument<String>("roomId")
-            ?: return result.error("NO_ROOM", "roomId required", null)
+        val token = call.argument<String>("token") ?: return result.error("NO_TOKEN", "token required", null)
+        val roomId = call.argument<String>("roomId") ?: return result.error("NO_ROOM", "roomId required", null)
         val rtcMode = call.argument<String>("rtcMode") ?: "voice"
 
+        // Release previous RTC instance
         releaseRtc()
         activeRemoteUsers.clear()
         isVideoMode = rtcMode == "video"
+        currentRoomId = roomId
+
+        // Create config based on mode
+        val config = if (isVideoMode) {
+            RtcServiceSdk.Config.videoCall("https://funint.online", token, roomId)
+        } else {
+            RtcServiceSdk.Config.audioRoom("https://funint.online", token, roomId)
+        }
+
+        rtc = RtcServiceSdk(context, config, buildListener(roomId))
+
+        // Connect based on mode
+        if (isVideoMode) {
+            // For video: attach renderers and connect with video
+            doAttachRenderers()
+            rtc?.connectAndJoinVideoCall(roomId, RtcServiceSdk.VideoEffects.natural().toJson())
+        } else {
+            // For voice: just connect without video
+            rtc?.connectAndJoin()
+        }
+
+        result.success(null)
+    }
+
+    private fun handleRefreshToken(call: MethodCall, result: MethodChannel.Result) {
+        val token = call.argument<String>("token") ?: return result.error("NO_TOKEN", "token required", null)
+        val roomId = call.argument<String>("roomId") ?: return result.error("NO_ROOM", "roomId required", null)
+        val rtcMode = call.argument<String>("rtcMode") ?: "voice"
+
+        releaseRtc()
+        isVideoMode = rtcMode == "video"
+        currentRoomId = roomId
 
         val config = if (isVideoMode) {
             RtcServiceSdk.Config.videoCall("https://funint.online", token, roomId)
@@ -189,11 +211,9 @@ class FunintRtcPlugin :
         }
 
         rtc = RtcServiceSdk(context, config, buildListener(roomId))
-        
-        // Reset attach flag for new session
-        renderersAttached = false
 
         if (isVideoMode) {
+            doAttachRenderers()
             rtc?.connectAndJoinVideoCall(roomId, RtcServiceSdk.VideoEffects.natural().toJson())
         } else {
             rtc?.connectAndJoin()
@@ -202,65 +222,93 @@ class FunintRtcPlugin :
         result.success(null)
     }
 
-    private fun handleRefreshToken(call: MethodCall, result: MethodChannel.Result) {
-        val token = call.argument<String>("token")
-            ?: return result.error("NO_TOKEN", "token required", null)
-        val roomId = call.argument<String>("roomId")
-            ?: return result.error("NO_ROOM", "roomId required", null)
-        val rtcMode = call.argument<String>("rtcMode") ?: "voice"
+    // ── Renderer attachment ───────────────────────────────────────────────────
 
-        Log.d(TAG, "Refreshing token for room $roomId")
-        releaseRtc()
-
-        val config = if (rtcMode == "video") {
-            RtcServiceSdk.Config.videoCall("https://funint.online", token, roomId)
-        } else {
-            RtcServiceSdk.Config.audioRoom("https://funint.online", token, roomId)
+    private fun doAttachRenderers() {
+        if (!isVideoMode) {
+            Log.d(TAG, "Skipping renderer attachment - voice mode")
+            return
         }
-
-        rtc = RtcServiceSdk(context, config, buildListener(roomId))
-        renderersAttached = false
         
-        if (isVideoMode) rtc?.connectAndJoinVideoCall(roomId, RtcServiceSdk.VideoEffects.natural().toJson())
-        else rtc?.connectAndJoin()
-
-        result.success(null)
+        val local = localRenderer
+        val remote = remoteRenderer
+        val sdk = rtc
+        
+        if (local != null && remote != null && sdk != null) {
+            sdk.attachRenderers(local, remote)
+            Log.d(TAG, "✅ attachRenderers done")
+        } else {
+            Log.w(TAG, "⚠ attachRenderers skipped - local=${local != null} remote=${remote != null} sdk=${sdk != null}")
+        }
     }
+
+    // ── SDK listener ─────────────────────────────────────────────────────────
 
     private fun buildListener(roomId: String): RtcServiceSdk.Listener {
         return object : RtcServiceSdk.Listener {
+
             override fun onConnected(socketId: String) {
                 Log.d(TAG, "Socket connected: $socketId")
                 emit("connected", mapOf("socketId" to socketId))
             }
+
             override fun onRoomJoined(roomId: String) {
                 Log.d(TAG, "Room joined: $roomId")
                 emit("joinedChannel", mapOf("channel" to roomId))
+                
+                // Only attach renderers for video mode
+                if (isVideoMode) {
+                    mainHandler.post { doAttachRenderers() }
+                }
             }
+
             override fun onLocalStream(stream: org.webrtc.MediaStream) {
-                Log.d(TAG, "Local stream ready: ${stream.id}")
+                Log.d(TAG, "Local stream: ${stream.id}")
                 emit("localStream", mapOf("streamId" to stream.id))
+                
+                // Only attach renderers for video mode
+                if (isVideoMode) {
+                    mainHandler.post { doAttachRenderers() }
+                }
             }
+
             override fun onRemoteStream(stream: org.webrtc.MediaStream) {
                 val uid = stream.id
                 Log.d(TAG, "Remote stream: $uid")
-                if (!activeRemoteUsers.contains(uid)) {
-                    activeRemoteUsers.add(uid)
+                
+                if (activeRemoteUsers.add(uid)) {
                     emit("remoteUserJoined", mapOf("uid" to uid))
                 }
-            }
-            override fun onRtcConnectionIndicatorChanged(indicator: RtcServiceSdk.ConnectionIndicator) {
-                Log.d(TAG, "Connection state: ${indicator.name}")
-                emit("connectionState", mapOf("state" to indicator.name))
-                if (indicator == RtcServiceSdk.ConnectionIndicator.FAILED ||
-                    indicator == RtcServiceSdk.ConnectionIndicator.DISCONNECTED) {
-                    val departed = activeRemoteUsers.toList()
-                    activeRemoteUsers.clear()
-                    departed.forEach { uid ->
-                        emit("remoteUserLeft", mapOf("uid" to uid))
-                    }
+                
+                // Only attach renderers for video mode
+                if (isVideoMode) {
+                    mainHandler.post { doAttachRenderers() }
                 }
             }
+
+            override fun onRtcConnectionIndicatorChanged(indicator: RtcServiceSdk.ConnectionIndicator) {
+                Log.d(TAG, "State: ${indicator.name}")
+                emit("connectionState", mapOf("state" to indicator.name))
+                
+                when (indicator) {
+                    RtcServiceSdk.ConnectionIndicator.IN_ROOM -> {
+                        // Successfully connected
+                        emit("connected", mapOf("roomId" to roomId))
+                    }
+                    RtcServiceSdk.ConnectionIndicator.FAILED -> {
+                        emitError("Connection failed")
+                    }
+                    RtcServiceSdk.ConnectionIndicator.DISCONNECTED -> {
+                        // Clean up remote users
+                        activeRemoteUsers.toList().forEach { 
+                            emit("remoteUserLeft", mapOf("uid" to it))
+                        }
+                        activeRemoteUsers.clear()
+                    }
+                    else -> { /* Other states */ }
+                }
+            }
+
             override fun onError(message: String) {
                 Log.e(TAG, "RTC error: $message")
                 emitError(message)
@@ -268,33 +316,36 @@ class FunintRtcPlugin :
         }
     }
 
+    // ── Release ───────────────────────────────────────────────────────────────
+
     private fun releaseRtc() {
-        // Follow the official SDK lifecycle: leaveRoom() then release()
         rtc?.leaveRoom()
         rtc?.release()
         rtc = null
-        
-        // Clear renderer references
-        localRenderer = null
-        remoteRenderer = null
-        
-        // Reset attach flag
-        renderersAttached = false
-        
         activeRemoteUsers.clear()
-        Log.d(TAG, "RTC released and renderers cleared")
+        currentRoomId = null
+        isVideoMode = false
+        emit("leftChannel", mapOf("channel" to currentRoomId))
+        Log.d(TAG, "RTC released")
     }
+
+    // ── Emit helpers ──────────────────────────────────────────────────────────
 
     private fun emit(event: String, extra: Map<String, Any?> = emptyMap()) {
-        val payload = mutableMapOf<String, Any?>("event" to event)
-        payload.putAll(extra)
-        mainHandler.post { eventSink?.success(payload) }
+        val payload = mutableMapOf<String, Any?>("event" to event).apply { putAll(extra) }
+        mainHandler.post { 
+            try {
+                eventSink?.success(payload)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error emitting event: $e")
+            }
+        }
     }
 
-    private fun emitError(message: String) {
-        emit("error", mapOf("message" to message))
-    }
+    private fun emitError(message: String) = emit("error", mapOf("message" to message))
 }
+
+// ── Video view factory ──────────────────────────────────────────────────────
 
 class RtcVideoViewFactory(private val context: Context) :
     PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -311,20 +362,14 @@ class RtcVideoView(context: Context, private val isLocal: Boolean) : PlatformVie
         renderer.init(FunintRtcPlugin.rootEglBase.eglBaseContext, null)
         renderer.setEnableHardwareScaler(true)
         renderer.setMirror(isLocal)
-        renderer.setZOrderOnTop(true)
-        renderer.setZOrderMediaOverlay(true)
+        
+        // Important: Don't set Z-order on top for Flutter compatibility
+        // renderer.setZOrderOnTop(false) - this is default
 
         if (isLocal) {
             FunintRtcPlugin.localRenderer = renderer
         } else {
             FunintRtcPlugin.remoteRenderer = renderer
-        }
-        
-        // Try to attach if both renderers exist and SDK is ready
-        if (FunintRtcPlugin.localRenderer != null && 
-            FunintRtcPlugin.remoteRenderer != null && 
-            !FunintRtcPlugin.renderersAttached) {
-            // We don't auto-attach here - let Flutter call attachRenderers
         }
     }
 

@@ -1,7 +1,7 @@
 class RtcConfig {
   // ── Chadnichok RTC Server ─────────────────────────────
   static const String serverUrl = 'wss://chadnichok.com';
-  static const String apiKey = 'ap_201fdec1ecebb8804d32b0a4';
+  static const String apiKey = 'rtc_app_b7dea188f54a4b0da05229d4bd2981af';
   static const String apiSecret = 'YOUR_APP_SECRET';
   static const String sdkTokenUrl = 'https://chadnichok.com/auth/sdkTokens';
   static const String livekitTokenUrl =

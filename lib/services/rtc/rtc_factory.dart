@@ -1,11 +1,9 @@
-import 'package:hapi/services/rtc/funint_rtc_service.dart';
+import 'package:hapi/services/rtc/rtc_interface.dart';
 
-import 'rtc_interface.dart';
-// import 'rtc_service.dart';
+import 'funint_rtc_service.dart'; // renamed file
 
 class RTCFactory {
   static IRTCService create() {
-    // return RTCService();
-    return FunintRtcService();
+    return FunintRtcService(); // now implements IRTCService
   }
 }
